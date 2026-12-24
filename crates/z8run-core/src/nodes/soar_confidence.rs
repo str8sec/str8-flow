@@ -815,7 +815,7 @@ pub fn evaluate_phishing(input: &Value) -> Value {
         "auto_block": auto_block,
         "need_confirm": need_confirm,
         "needs_decision": needs_decision,
-        "action_kind": "sinkhole",
+        "action_kind": if is_ip_literal { "acknowledge" } else { "sinkhole" },
         "hitl_deadline_secs": if needs_decision { 900 } else { 0 },
         "decision_key": decision_key.clone(),
         "did": decision_key,
@@ -1117,6 +1117,7 @@ mod tests {
         assert_eq!(gsb_hit["auto_block"], true);
         assert_eq!(gsb_hit["status_fleet"], "blocked");
         assert_eq!(gsb_hit["severity"], "HIGH");
+        assert_eq!(gsb_hit["action_kind"], "sinkhole");
 
         let us_susp = evaluate_phishing(&json!({
             "url": "https://maybe.invalid/form",
@@ -1147,6 +1148,7 @@ mod tests {
         assert_eq!(ip_phish["verdict"], "malicious");
         assert_eq!(ip_phish["auto_block"], false);
         assert_eq!(ip_phish["needs_decision"], true);
+        assert_eq!(ip_phish["action_kind"], "acknowledge");
 
         let malformed_200 = evaluate_phishing(&json!({
             "url": "https://weird.invalid/x",
