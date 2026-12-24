@@ -12,8 +12,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::soar_common::{
-    env_non_empty, http_json, resolve_alert_log_url, resolve_trusted_token, sanitize_diagnostic,
-    unwrap_trigger_body,
+    env_non_empty, http_json, resolve_alert_log_url, resolve_fleet_url, resolve_trusted_token,
+    sanitize_diagnostic, unwrap_trigger_body,
 };
 use crate::configure_fields;
 use crate::engine::NodeExecutor;
@@ -131,6 +131,7 @@ pub fn parse_telegram_callback(raw: &Value) -> Value {
         "callbackQueryId": cq.get("id").cloned().unwrap_or(json!("")),
         "analyst": analyst,
         "origText": text,
+        "origEntities": msg_obj.get("entities").cloned().unwrap_or_else(|| json!([])),
     })
 }
 
@@ -248,15 +249,152 @@ fn basename_of(path: &str) -> &str {
 }
 
 fn format_agent_line(agent: &str, payload: &Value) -> String {
+    let agent_id = payload
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "000" && *s != agent);
     let ip = payload
         .get("srcip")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "0.0.0.0" && *s != agent);
-    match ip {
-        Some(ip) => format!("{} ({})", escape_html(agent), escape_html(ip)),
-        None => escape_html(agent),
+    let mut extras = Vec::new();
+    if let Some(aid) = agent_id {
+        extras.push(escape_html(aid));
     }
+    if let Some(ip) = ip {
+        extras.push(escape_html(ip));
+    }
+    if extras.is_empty() {
+        escape_html(agent)
+    } else {
+        format!("{} ({})", escape_html(agent), extras.join(", "))
+    }
+}
+
+fn resolve_dashboard_alert_url(payload: &Value, tab: &str) -> Option<String> {
+    let base = resolve_dashboard_url()?;
+    let trimmed = base.trim_end_matches('/');
+    let mut url = format!("{trimmed}/?view=security-events&tab={tab}");
+    if tab == "events" {
+        if let Some(aid) = payload
+            .get("agent_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "000" && *s != "-")
+        {
+            let encoded: String = aid
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !encoded.is_empty() {
+                url.push_str(&format!("&events_agent={encoded}"));
+            }
+        }
+    }
+    Some(url)
+}
+
+fn action_display_label(action: &str) -> String {
+    match action {
+        "false_positive" => "False Positive".to_string(),
+        "quarantine" => "Karantina".to_string(),
+        "sinkhole" => "Sinkhole".to_string(),
+        "acknowledged" => "Ditinjau".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn resolved_status_text(action: &str, ar_status: &str) -> String {
+    if ar_status == "gagal" {
+        format!("Gagal eksekusi {} (perlu cek agent)", action_display_label(action))
+    } else if ar_status == "skipped-system-file" {
+        "Dilewati (file sistem dilindungi)".to_string()
+    } else {
+        match action {
+            "false_positive" => "Selesai (False Positive)".to_string(),
+            "quarantine" => "Selesai (Karantina dipicu)".to_string(),
+            "sinkhole" => "Selesai (Sinkhole dipicu)".to_string(),
+            "acknowledged" => "Selesai (Ditinjau analis)".to_string(),
+            other => format!("Selesai ({other})"),
+        }
+    }
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn truncate_to_utf16(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    let mut end_byte = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > max_units {
+            break;
+        }
+        units += ch_units;
+        end_byte = idx + ch.len_utf8();
+    }
+    &s[..end_byte]
+}
+
+fn rewrite_status_and_shift_entities(
+    orig: &str,
+    orig_entities: &[Value],
+    new_status: Option<&str>,
+) -> (String, Vec<Value>) {
+    let mut text = orig.to_string();
+    let mut entities: Vec<Value> = orig_entities
+        .iter()
+        .filter(|e| e.is_object())
+        .cloned()
+        .collect();
+
+    if let Some(replacement_status) = new_status {
+        let status_prefix = if text.starts_with("Status: ") {
+            Some(0usize)
+        } else {
+            text.find("\nStatus: ").map(|p| p + 1)
+        };
+        if let Some(line_start) = status_prefix {
+            let val_start = line_start + "Status: ".len();
+            let val_end = text[val_start..]
+                .find('\n')
+                .map(|rel| val_start + rel)
+                .unwrap_or(text.len());
+            let old_val_u16 = utf16_len(&text[val_start..val_end]);
+            let new_val_u16 = utf16_len(replacement_status);
+            let val_start_u16 = utf16_len(&text[..val_start]);
+            let val_end_u16 = val_start_u16 + old_val_u16;
+            let delta = new_val_u16 as isize - old_val_u16 as isize;
+
+            text = format!(
+                "{}{}{}",
+                &text[..val_start],
+                replacement_status,
+                &text[val_end..]
+            );
+
+            for ent in &mut entities {
+                let Some(obj) = ent.as_object_mut() else {
+                    continue;
+                };
+                let off = obj.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let len = obj.get("length").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if off >= val_end_u16 {
+                    let shifted = (off as isize + delta).max(0) as usize;
+                    obj.insert("offset".into(), json!(shifted));
+                } else if off < val_start_u16 && off + len >= val_end_u16 {
+                    let new_len = (len as isize + delta).max(0) as usize;
+                    obj.insert("length".into(), json!(new_len));
+                }
+            }
+        }
+    }
+
+    (text, entities)
 }
 
 fn status_label_with_sla(payload: &Value) -> String {
@@ -386,9 +524,9 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let header = if auto_block {
-            format!("<b>{} - PHISHING DIBLOKIR OTOMATIS</b>", escape_html(sev))
+            format!("<b>[{}] PHISHING DIBLOKIR OTOMATIS</b>", escape_html(sev))
         } else {
-            format!("<b>{} - ALERT PHISHING</b>", escape_html(sev))
+            format!("<b>[{}] ALERT PHISHING</b>", escape_html(sev))
         };
 
         let mut meta = vec![
@@ -404,17 +542,19 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             escape_html(gsb),
             escape_html(us)
         ));
-
-        let mut sections = vec![header, meta.join("\n")];
-        let mut decision_block = format!("<b>Keputusan:</b> {}", escape_html(&reason_fmt));
+        meta.push(format!("<b>Kebijakan:</b> {}", escape_html(&reason_fmt)));
         if payload.get("degraded").and_then(|v| v.as_bool()) == Some(true) {
             if let Some(dr) = payload.get("degraded_reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                decision_block.push_str(&format!("\n<b>Peringatan:</b> {}", escape_html(dr)));
+                meta.push(format!("<b>Peringatan:</b> {}", escape_html(dr)));
             }
         }
-        sections.push(decision_block);
-        sections.push(format!("<b>Analisis AI:</b>\n{}", escape_html(&ai)));
-        if let Some(dash) = resolve_dashboard_url() {
+
+        let mut sections = vec![header, meta.join("\n")];
+        sections.push(format!(
+            "<b>Analisis AI:</b>\n<blockquote>{}</blockquote>",
+            escape_html(&ai)
+        ));
+        if let Some(dash) = resolve_dashboard_alert_url(payload, "events") {
             sections.push(format!(
                 "<a href=\"{}\">Buka di Dashboard</a>",
                 escape_html(&dash)
@@ -427,7 +567,7 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
     }
 
     let title = malware_title_for_payload(payload);
-    let header = format!("<b>{} - {}</b>", escape_html(sev), escape_html(title));
+    let header = format!("<b>[{}] {}</b>", escape_html(sev), escape_html(title));
 
     let file = truncate_chars(
         payload.get("filename").and_then(|v| v.as_str()).unwrap_or("-"),
@@ -467,6 +607,7 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
         format!("<b>Agent:</b> {}", format_agent_line(agent, payload)),
         format!("<b>Status:</b> {}", escape_html(&status_label_with_sla(payload))),
     ];
+    let mut telemetry_block: Option<String> = None;
 
     let chain_opt = payload.get("chain").filter(|v| v.is_object());
     if let Some(chain) = chain_opt {
@@ -491,32 +632,6 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             meta.push(format!("<b>File:</b> <code>{}</code>", escape_html(&file)));
         }
 
-        if let Some(p_cmd) = chain
-            .get("parentCommandLine")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            meta.push(format!(
-                "<b>Parent:</b> <code>{}</code>",
-                escape_html(&truncate_chars(p_cmd, 200))
-            ));
-        }
-
-        let cmd_opt = chain
-            .get("commandLine")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(cmd) = cmd_opt {
-            meta.push(format!(
-                "<b>Command:</b> <code>{}</code>",
-                escape_html(&truncate_chars(cmd, 240))
-            ));
-        } else {
-            meta.push(format!("<b>Path:</b> <code>{}</code>", escape_html(&path)));
-        }
-
         let rule_id = payload
             .get("rule_id")
             .and_then(|v| v.as_str())
@@ -539,6 +654,34 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             meta.push(format!("<b>Hash:</b> <code>{}</code>", escape_html(h)));
         }
         meta.push(format!("<b>Deteksi:</b> {}", escape_html(&chain_det)));
+        meta.push(format!("<b>Kebijakan:</b> {}", escape_html(&reason_fmt)));
+
+        let mut tel_lines = vec!["<b>Telemetri Proses:</b>".to_string()];
+        if let Some(p_cmd) = chain
+            .get("parentCommandLine")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tel_lines.push(format!(
+                "<b>Parent:</b> <code>{}</code>",
+                escape_html(&truncate_chars(p_cmd, 200))
+            ));
+        }
+        if let Some(cmd) = chain
+            .get("commandLine")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tel_lines.push(format!(
+                "<b>Command:</b> <code>{}</code>",
+                escape_html(&truncate_chars(cmd, 240))
+            ));
+        } else {
+            tel_lines.push(format!("<b>Path:</b> <code>{}</code>", escape_html(&path)));
+        }
+        telemetry_block = Some(format!("<blockquote expandable>{}</blockquote>", tel_lines.join("\n")));
     } else {
         meta.push(format!("<b>File:</b> <code>{}</code>", escape_html(&file)));
         meta.push(format!("<b>Path:</b> <code>{}</code>", escape_html(&path)));
@@ -546,14 +689,17 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             meta.push(format!("<b>Hash:</b> <code>{}</code>", escape_html(h)));
         }
         meta.push(format!("<b>Deteksi:</b> {}", escape_html(&det_display)));
+        meta.push(format!("<b>Kebijakan:</b> {}", escape_html(&reason_fmt)));
     }
 
-    let mut sections = vec![
-        header,
-        meta.join("\n"),
-        format!("<b>Keputusan:</b> {}", escape_html(&reason_fmt)),
-        format!("<b>Analisis AI:</b>\n{}", escape_html(&ai)),
-    ];
+    let mut sections = vec![header, meta.join("\n")];
+    if let Some(tel) = telemetry_block {
+        sections.push(tel);
+    }
+    sections.push(format!(
+        "<b>Analisis AI:</b>\n<blockquote>{}</blockquote>",
+        escape_html(&ai)
+    ));
 
     let is_sys = payload
         .get("is_system_file")
@@ -567,7 +713,7 @@ pub fn format_alert_message_with_mode(payload: &Value) -> (String, bool) {
             ));
         }
     }
-    if let Some(dash) = resolve_dashboard_url() {
+    if let Some(dash) = resolve_dashboard_alert_url(payload, "events") {
         links.push(format!(
             "<a href=\"{}\">Buka di Dashboard</a>",
             escape_html(&dash)
@@ -595,16 +741,58 @@ impl NodeExecutor for SoarTelegramNode {
             return Ok(vec![msg.derive(msg.source_node, "output", parsed)]);
         }
 
-        let bot_token = if !self.bot_token.trim().is_empty() {
+        let mut bot_token = if !self.bot_token.trim().is_empty() {
             self.bot_token.trim().to_string()
         } else {
             env_non_empty("TELEGRAM_BOT_TOKEN").unwrap_or_default()
         };
-        let default_chat_id = if !self.chat_id.trim().is_empty() {
+        let mut default_chat_id = if !self.chat_id.trim().is_empty() {
             self.chat_id.trim().to_string()
         } else {
             env_non_empty("TELEGRAM_CHAT_ID").unwrap_or_default()
         };
+        let mut tg_disabled_by_wui = false;
+        if !self.dry_run {
+            let fleet = resolve_fleet_url("");
+            if let Some(tok) = resolve_trusted_token(&fleet, &fleet, &["FLEET_COMMAND_TOKEN"]) {
+                if let Ok((200..=299, cfg)) = http_json(
+                    Method::GET,
+                    &format!("{fleet}/api/settings/runtime-config"),
+                    Some(&tok),
+                    &[],
+                    None,
+                    3000,
+                )
+                .await
+                {
+                    if let Some(tg) = cfg.get("telegram") {
+                        if tg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                            tg_disabled_by_wui = true;
+                        }
+                        if self.bot_token.trim().is_empty() {
+                            if let Some(rt_tok) = tg
+                                .get("bot_token")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                bot_token = rt_tok.to_string();
+                            }
+                        }
+                        if self.chat_id.trim().is_empty() {
+                            if let Some(rt_cid) = tg
+                                .get("chat_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                default_chat_id = rt_cid.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let (tg_method, tg_body) = match self.operation.as_str() {
             "answer_callback" => {
@@ -644,6 +832,12 @@ impl NodeExecutor for SoarTelegramNode {
                     .get("origText")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let orig_entities = msg
+                    .payload
+                    .get("origEntities")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 let analyst = msg
                     .payload
                     .get("analyst")
@@ -683,20 +877,59 @@ impl NodeExecutor for SoarTelegramNode {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                let footer = if !resolve_error.is_empty() {
-                    format!("\n\nGagal memproses keputusan ({resolve_error}) oleh {analyst}")
-                } else if is_dup {
-                    format!("\n\nKeputusan sudah diproses sebelumnya (klik ulang oleh {analyst})")
-                } else if ar_status == "gagal" {
-                    format!("\n\nGagal eksekusi {action} ({ar_detail}) oleh {analyst} pada {decided_at} WITA")
-                } else if ar_status == "skipped-system-file" {
-                    format!("\n\nAksi {action} dilewati (file sistem dilindungi) oleh {analyst} pada {decided_at} WITA")
+                let new_status_line = if resolve_error.is_empty() && !is_dup {
+                    Some(resolved_status_text(action, ar_status))
                 } else {
-                    format!("\n\nKeputusan: {action} oleh {analyst} pada {decided_at} WITA")
+                    None
                 };
-                let footer_chars = footer.chars().count();
-                let max_orig = 4096usize.saturating_sub(footer_chars);
-                let orig_trimmed: String = orig.chars().take(max_orig).collect();
+                let (rewritten_orig, shifted_entities) = rewrite_status_and_shift_entities(
+                    orig,
+                    &orig_entities,
+                    new_status_line.as_deref(),
+                );
+
+                let footer_header = "Status Keputusan:";
+                let action_lbl = action_display_label(action);
+                let footer_body = if !resolve_error.is_empty() {
+                    format!("Gagal memproses keputusan ({resolve_error}) oleh {analyst}")
+                } else if is_dup {
+                    format!("Keputusan sudah diproses sebelumnya (klik ulang oleh {analyst})")
+                } else if ar_status == "gagal" {
+                    format!("Gagal eksekusi {action} ({ar_detail}) oleh {analyst} pada {decided_at} WITA")
+                } else if ar_status == "skipped-system-file" {
+                    format!("Aksi {action} dilewati (file sistem dilindungi) oleh {analyst} pada {decided_at} WITA")
+                } else {
+                    format!("{action_lbl} oleh {analyst} pada {decided_at} WITA")
+                };
+                let footer = format!("\n\n{footer_header}\n{footer_body}");
+                let footer_u16 = utf16_len(&footer);
+                let max_orig_u16 = 4096usize.saturating_sub(footer_u16);
+                let orig_trimmed = truncate_to_utf16(&rewritten_orig, max_orig_u16);
+                let orig_trimmed_u16 = utf16_len(orig_trimmed);
+
+                let mut final_entities: Vec<Value> = shifted_entities
+                    .into_iter()
+                    .filter(|ent| {
+                        let off = ent.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let len = ent.get("length").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        len > 0 && off + len <= orig_trimmed_u16
+                    })
+                    .collect();
+
+                let footer_block_offset = orig_trimmed_u16 + utf16_len("\n\n");
+                let footer_header_u16 = utf16_len(footer_header);
+                let footer_block_u16 = footer_header_u16 + utf16_len("\n") + utf16_len(&footer_body);
+                final_entities.push(json!({
+                    "type": "blockquote",
+                    "offset": footer_block_offset,
+                    "length": footer_block_u16,
+                }));
+                final_entities.push(json!({
+                    "type": "bold",
+                    "offset": footer_block_offset,
+                    "length": footer_header_u16,
+                }));
+
                 let new_text = format!("{orig_trimmed}{footer}");
                 (
                     "editMessageText",
@@ -704,6 +937,8 @@ impl NodeExecutor for SoarTelegramNode {
                         "chat_id": chat_id,
                         "message_id": message_id,
                         "text": new_text,
+                        "entities": final_entities,
+                        "disable_web_page_preview": true,
                         "reply_markup": { "inline_keyboard": [] }
                     }),
                 )
@@ -722,18 +957,36 @@ impl NodeExecutor for SoarTelegramNode {
                 ("sendMessage", body)
             }
             "send_escalation" => {
-                let text = msg
+                let raw = msg
                     .payload
                     .get("escalation_text")
                     .or_else(|| msg.payload.get("message"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Eskalasi SLA HITL: ada keputusan analis melewati batas waktu.")
-                    .to_string();
+                    .unwrap_or("ESKALASI SLA HITL: ada keputusan analis melewati batas waktu.")
+                    .trim();
+                let mut lines = raw.lines();
+                let first = lines.next().unwrap_or(raw);
+                let rest: Vec<&str> = lines.collect();
+                let mut html_parts = vec![format!("<b>{}</b>", escape_html(first))];
+                if !rest.is_empty() {
+                    html_parts.push(format!(
+                        "<blockquote>{}</blockquote>",
+                        escape_html(&rest.join("\n"))
+                    ));
+                }
+                if let Some(dash) = resolve_dashboard_alert_url(&msg.payload, "commands") {
+                    html_parts.push(format!(
+                        "<a href=\"{}\">Buka Antrean HITL</a>",
+                        escape_html(&dash)
+                    ));
+                }
                 (
                     "sendMessage",
                     json!({
                         "chat_id": default_chat_id,
-                        "text": text,
+                        "text": html_parts.join("\n\n"),
+                        "parse_mode": "HTML",
+                        "disable_web_page_preview": true,
                     }),
                 )
             }
@@ -770,6 +1023,24 @@ impl NodeExecutor for SoarTelegramNode {
                         "dry_run": true,
                         "method": tg_method,
                         "payload": tg_body,
+                    }),
+                );
+            }
+            return Ok(vec![msg.derive(msg.source_node, "output", out)]);
+        }
+
+        if tg_disabled_by_wui
+            && matches!(
+                self.operation.as_str(),
+                "send_alert" | "send_info" | "send_escalation"
+            )
+        {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "telegram_result".into(),
+                    json!({
+                        "ok": true,
+                        "skipped": "telegram_disabled",
                     }),
                 );
             }
@@ -1113,6 +1384,40 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(dup_txt.contains("sudah diproses sebelumnya"));
+
+        // Preserves original entities (including clickable text_link) and updates Status line
+        let orig = "[SEDANG] RANTAI PROSES MENCURIGAKAN\n\nAgent: BALI-HANDMADE (016)\nStatus: Menunggu persetujuan analis (SLA 15 mnt)\n\nBuka di Dashboard";
+        let link_off = utf16_len("[SEDANG] RANTAI PROSES MENCURIGAKAN\n\nAgent: BALI-HANDMADE (016)\nStatus: Menunggu persetujuan analis (SLA 15 mnt)\n\n");
+        let link_len = utf16_len("Buka di Dashboard");
+        let fp_msg = FlowMessage::new(
+            Uuid::now_v7(),
+            "output",
+            json!({
+                "origText": orig,
+                "origEntities": [
+                    { "type": "bold", "offset": 0, "length": utf16_len("[SEDANG] RANTAI PROSES MENCURIGAKAN") },
+                    { "type": "text_link", "offset": link_off, "length": link_len, "url": "https://soar.example/?view=security-events&tab=events&events_agent=016" }
+                ],
+                "analyst": "Ravi Arnan",
+                "decidedAt": "2026-12-16 15:50:54",
+                "decision_action": "false_positive",
+                "chatId": 123,
+                "messageId": 99
+            }),
+            Uuid::now_v7(),
+        );
+        let fp_out = node.process(fp_msg).await.unwrap();
+        let fp_payload = &fp_out[0].payload["telegram_result"]["payload"];
+        assert!(fp_payload.get("parse_mode").is_none());
+        let fp_txt = fp_payload["text"].as_str().unwrap();
+        assert!(fp_txt.contains("Status: Selesai (False Positive)\n"));
+        assert!(fp_txt.contains("Status Keputusan:\nFalse Positive oleh Ravi Arnan pada 2026-12-16 15:50:54 WITA"));
+        let ents = fp_payload["entities"].as_array().unwrap();
+        let link_ent = ents.iter().find(|e| e["type"] == "text_link").unwrap();
+        let expected_off = utf16_len("[SEDANG] RANTAI PROSES MENCURIGAKAN\n\nAgent: BALI-HANDMADE (016)\nStatus: Selesai (False Positive)\n\n");
+        assert_eq!(link_ent["offset"], expected_off);
+        assert_eq!(link_ent["length"], link_len);
+        assert!(ents.iter().any(|e| e["type"] == "blockquote"));
     }
 
     #[tokio::test]
@@ -1148,11 +1453,11 @@ mod tests {
         assert_eq!(payload["parse_mode"], "HTML");
         assert_eq!(payload["disable_web_page_preview"], true);
         let txt = payload["text"].as_str().unwrap();
-        assert!(txt.starts_with("<b>INFO - TANPA INDIKASI MALWARE</b>\n\n"));
+        assert!(txt.starts_with("<b>[INFO] TANPA INDIKASI MALWARE</b>\n\n"));
         assert!(txt.contains("<b>Agent:</b> nixbox\n<b>Status:</b> Observasi\n"));
         assert!(txt.contains("<code>file_&lt;test&gt;&amp;1.bin</code>"));
-        assert!(txt.contains("<b>Keputusan:</b> Tanpa indikator malware"));
-        assert!(txt.contains("<b>Analisis AI:</b>\nBerkas tidak menunjukkan indikasi berbahaya."));
+        assert!(txt.contains("<b>Kebijakan:</b> Tanpa indikator malware"));
+        assert!(txt.contains("<b>Analisis AI:</b>\n<blockquote>Berkas tidak menunjukkan indikasi berbahaya.</blockquote>"));
         assert!(txt.contains("https://www.virustotal.com/gui/file/"));
     }
 
@@ -1161,6 +1466,7 @@ mod tests {
         let msg = json!({
             "severity": "CRITICAL",
             "severityLabel": "KRITIS",
+            "agent_id": "016",
             "agent_name": "e2e-test-win10",
             "srcip": "192.168.1.99",
             "needs_decision": true,
@@ -1180,14 +1486,15 @@ mod tests {
             }
         });
         let txt = format_alert_message(&msg);
-        assert!(txt.contains("<b>Agent:</b> e2e-test-win10 (192.168.1.99)"));
+        assert!(txt.contains("<b>[KRITIS] RANTAI PROSES MENCURIGAKAN</b>"));
+        assert!(txt.contains("<b>Agent:</b> e2e-test-win10 (016, 192.168.1.99)"));
         assert!(txt.contains("<b>Status:</b> Menunggu persetujuan analis (SLA 15 mnt)"));
         assert!(txt.contains("<b>Rantai:</b> <code>cmd.exe -&gt; powershell.exe</code>"));
-        assert!(txt.contains("<b>Parent:</b> <code>cmd.exe /c e2e-dropper.bat</code>"));
-        assert!(txt.contains("<b>Command:</b> <code>powershell.exe -NoP -W Hidden -Enc ZTJlLXRlc3Q=</code>"));
+        assert!(txt.contains("<blockquote expandable><b>Telemetri Proses:</b>\n<b>Parent:</b> <code>cmd.exe /c e2e-dropper.bat</code>\n<b>Command:</b> <code>powershell.exe -NoP -W Hidden -Enc ZTJlLXRlc3Q=</code></blockquote>"));
         assert!(!txt.contains("<b>Path:</b>"));
         assert!(txt.contains("<b>Deteksi:</b> Rule 110002 (LOLBin PowerShell hidden encoded command spawned from cmd.exe)"));
-        assert!(txt.contains("<b>Keputusan:</b> Rantai proses mencurigakan: binary bisa sah; keputusan analis"));
+        assert!(txt.contains("<b>Kebijakan:</b> Rantai proses mencurigakan: binary bisa sah; keputusan analis"));
+        assert!(txt.contains("<b>Analisis AI:</b>\n<blockquote>Isolasi host segera.</blockquote>"));
     }
 
     #[test]
@@ -1210,7 +1517,7 @@ mod tests {
         });
         let txt = format_alert_message(&msg);
         assert!(txt.contains("<b>Deteksi:</b> 0/0 (VT tidak terverifikasi)"));
-        assert!(txt.contains("<b>Keputusan:</b> Indikator lemah / belum terverifikasi; keputusan analis"));
+        assert!(txt.contains("<b>Kebijakan:</b> Indikator lemah / belum terverifikasi; keputusan analis"));
         assert!(txt.contains("<b>Status:</b> Menunggu persetujuan analis (SLA 15 mnt)"));
     }
 
