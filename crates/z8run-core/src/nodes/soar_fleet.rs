@@ -159,6 +159,28 @@ pub fn build_webhook_log_payload(payload: &Value) -> Value {
     if let Some(sc) = payload.get("syscheck").filter(|v| v.is_object()) {
         out["syscheck"] = sc.clone();
     }
+    let chain_obj = payload.get("chain").filter(|v| v.is_object());
+    let pick_chain = |keys: &[&str]| -> String {
+        for src in [chain_obj, Some(payload)].into_iter().flatten() {
+            let s = first_non_blank(src, keys);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        String::new()
+    };
+    let cmd_line = pick_chain(&["commandLine", "command_line"]);
+    if !cmd_line.is_empty() {
+        out["command_line"] = json!(cmd_line);
+    }
+    let parent_img = pick_chain(&["parentImage", "parent_image"]);
+    if !parent_img.is_empty() {
+        out["parent_image"] = json!(parent_img);
+    }
+    let parent_cmd = pick_chain(&["parentCommandLine", "parent_command_line"]);
+    if !parent_cmd.is_empty() {
+        out["parent_command_line"] = json!(parent_cmd);
+    }
     out
 }
 
@@ -1061,5 +1083,22 @@ mod tests {
         assert_eq!(ph["path"], "https://evil.invalid/login");
         assert_eq!(ph["status"], "sinkholed");
         assert_eq!(ph["verdict"], "malicious");
+
+        let ch = build_webhook_log_payload(&json!({
+            "agent_name": "BALI-HANDMADE",
+            "agent_id": "016",
+            "filepath": "C:\\Windows\\System32\\powershell.exe",
+            "rule_id": "110002",
+            "needs_decision": true,
+            "chain": {
+                "commandLine": "powershell.exe -Enc ZQBjAGgAbwA=",
+                "parentImage": "C:\\Windows\\System32\\cmd.exe",
+                "parentCommandLine": "cmd.exe /c dropper.bat"
+            }
+        }));
+        assert_eq!(ch["status"], "pending-hitl");
+        assert_eq!(ch["command_line"], "powershell.exe -Enc ZQBjAGgAbwA=");
+        assert_eq!(ch["parent_image"], "C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(ch["parent_command_line"], "cmd.exe /c dropper.bat");
     }
 }

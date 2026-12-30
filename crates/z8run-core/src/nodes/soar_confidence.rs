@@ -24,7 +24,7 @@ static MALWARE_FAMILY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(trojan|ransom|backdoor|stealer|infostealer|rat|worm|banker|dropper|loader|rootkit|spyware|keylogger|botnet|exploit|coinminer)").unwrap()
 });
 
-const EICAR_SHA256: &str = "275a021bbfb6489e5a62c837bd1997d1c35b5bd83db497d624139cf10d4cc1399";
+const EICAR_SHA256: &str = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
 const EICAR_MD5: &str = "44d88612fea8a8f36de82e1278abb02f";
 
 const RISKY_EXT: &[&str] = &[
@@ -815,7 +815,7 @@ pub fn evaluate_phishing(input: &Value) -> Value {
         "auto_block": auto_block,
         "need_confirm": need_confirm,
         "needs_decision": needs_decision,
-        "action_kind": "sinkhole",
+        "action_kind": if is_ip_literal { "acknowledge" } else { "sinkhole" },
         "hitl_deadline_secs": if needs_decision { 900 } else { 0 },
         "decision_key": decision_key.clone(),
         "did": decision_key,
@@ -1117,6 +1117,7 @@ mod tests {
         assert_eq!(gsb_hit["auto_block"], true);
         assert_eq!(gsb_hit["status_fleet"], "blocked");
         assert_eq!(gsb_hit["severity"], "HIGH");
+        assert_eq!(gsb_hit["action_kind"], "sinkhole");
 
         let us_susp = evaluate_phishing(&json!({
             "url": "https://maybe.invalid/form",
@@ -1147,6 +1148,7 @@ mod tests {
         assert_eq!(ip_phish["verdict"], "malicious");
         assert_eq!(ip_phish["auto_block"], false);
         assert_eq!(ip_phish["needs_decision"], true);
+        assert_eq!(ip_phish["action_kind"], "acknowledge");
 
         let malformed_200 = evaluate_phishing(&json!({
             "url": "https://weird.invalid/x",
@@ -1186,11 +1188,17 @@ mod tests {
 
     #[test]
     fn eicar_sha256_without_vt_still_escalates_to_auto_critical() {
+        // Hitung dari isi file asli; memakai konstantanya sendiri membuat hash salah tetap lulus.
+        let eicar_content = concat!(
+            r"X5O!P%@AP[4\PZX54(P^)7CC)7}$",
+            "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+        );
+        let eicar_hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(eicar_content));
         let eicar = evaluate_malware(
             &json!({
                 "filename": "e2e-eicar.exe",
                 "filepath": "C:\\Users\\karyawan\\Downloads\\e2e-eicar.exe",
-                "hash": EICAR_SHA256,
+                "hash": eicar_hash,
                 "vt": { "error": { "code": "MissingApiKey" } }
             }),
             &default_th(),
