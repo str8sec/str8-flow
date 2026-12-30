@@ -119,11 +119,11 @@ pub fn evaluate_chain(input: &Value) -> Value {
         .unwrap_or("000");
 
     let (severity, severity_icon, severity_label, silent) = if rule_level >= 12 {
-        ("CRITICAL", "ALERT", "KRITIS", false)
+        ("CRITICAL", "ALERT", "CRITICAL", false)
     } else if rule_level >= 7 {
-        ("HIGH", "HIGH", "TINGGI", false)
+        ("HIGH", "HIGH", "HIGH", false)
     } else {
-        ("MEDIUM", "WARN", "SEDANG", true)
+        ("MEDIUM", "WARN", "MEDIUM", true)
     };
 
     let tier = if severity == "CRITICAL" {
@@ -157,7 +157,7 @@ pub fn evaluate_chain(input: &Value) -> Value {
         "timestamp": input.get("timestamp").cloned().unwrap_or_else(|| json!(chrono::Utc::now().to_rfc3339())),
         "rule_id": rule_id,
         "rule_level": rule_level,
-        "rule_description": input.get("rule_description").cloned().unwrap_or(json!("Process chain mencurigakan")),
+        "rule_description": input.get("rule_description").cloned().unwrap_or(json!("Suspicious process chain")),
         "severity": severity,
         "severityIcon": severity_icon,
         "severityLabel": severity_label,
@@ -173,7 +173,7 @@ pub fn evaluate_chain(input: &Value) -> Value {
         "hitl_deadline_secs": 900,
         "decision_key": decision_key,
         "did": did,
-        "policy_reason": "rantai proses mencurigakan: binary bisa sah -> keputusan analis",
+        "policy_reason": "suspicious process chain: the program may be legitimate -> analyst decision",
         "notify": true,
     })
 }
@@ -440,16 +440,16 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
         !is_system_file && !has_indicator && !vt_known && !vt_unverified && (is_risky_ext || is_exec);
 
     let (severity, severity_icon, severity_label, silent, decision) = if is_system_file {
-        ("MEDIUM", "WARN", "SEDANG", false, "system-file")
+        ("MEDIUM", "WARN", "MEDIUM", false, "system-file")
     } else if is_canary_tampered {
-        ("CRITICAL", "ALERT", "KRITIS", false, "ransomware-canary")
+        ("CRITICAL", "ALERT", "CRITICAL", false, "ransomware-canary")
     } else if is_eicar
         || malicious >= th.vt_critical
         || (mb_threat && malicious >= 2)
         || (vt_confirmed_malware && malicious >= 5)
         || (is_double_extension && malicious >= 2)
     {
-        ("CRITICAL", "CRITICAL", "KRITIS", false, "threat-critical")
+        ("CRITICAL", "CRITICAL", "CRITICAL", false, "threat-critical")
     } else if is_double_extension
         || (mb_threat && th.mb_auto_escalate)
         || otx_threat
@@ -457,13 +457,13 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
         || malicious >= th.vt_high
         || (vt_confirmed_malware && malicious >= 1)
     {
-        ("HIGH", "HIGH", "TINGGI", false, "threat-high")
+        ("HIGH", "HIGH", "HIGH", false, "threat-high")
     } else if has_indicator {
-        ("MEDIUM", "WARN", "SEDANG", true, "weak-indicator")
+        ("MEDIUM", "WARN", "MEDIUM", true, "weak-indicator")
     } else if vt_unverified && (is_risky_ext || is_exec) {
-        ("MEDIUM", "WARN", "SEDANG", true, "unverified")
+        ("MEDIUM", "WARN", "MEDIUM", true, "unverified")
     } else if unknown_exec_review {
-        ("MEDIUM", "WARN", "SEDANG", true, "unknown-executable")
+        ("MEDIUM", "WARN", "MEDIUM", true, "unknown-executable")
     } else {
         ("INFO", "INFO", "INFO", true, "no-indicator")
     };
@@ -491,7 +491,7 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
                 false,
                 "fp_only",
                 0u64,
-                "perubahan file konfigurasi sistem: bukan vonis malware, AR dimatikan",
+                "system configuration file changed: not a malware verdict, automatic response is off",
             )
         } else if is_canary_tampered {
             (
@@ -501,7 +501,7 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
                 false,
                 "fp_only",
                 0u64,
-                "file umpan canary ransomware dimodifikasi (T1486) -> isolasi otomatis segera",
+                "ransomware canary file was modified (T1486) -> isolated automatically",
             )
         } else if severity == "CRITICAL" || severity == "HIGH" {
             let tier = if severity == "CRITICAL" {
@@ -512,22 +512,22 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
             let reason = if is_eicar
                 && !(malicious >= 1 || mb_threat || misp_threat || otx_threat)
             {
-                "Signature standar uji anti-malware EICAR terdeteksi; karantina otomatis dan notifikasi"
+                "EICAR anti-malware test file detected; quarantined automatically with a notification"
             } else if is_double_extension
                 && !(malicious >= 1 || mb_threat || misp_threat || otx_threat)
             {
-                "penyamaran ekstensi ganda (T1036.007) -> karantina otomatis + notifikasi"
+                "disguised double file extension (T1036.007) -> automatic quarantine + notification"
             } else {
-                "indikator threat intel / keluarga malware terkonfirmasi -> karantina otomatis + notifikasi"
+                "confirmed threat intel match or malware family -> automatic quarantine + notification"
             };
             (tier, "high", "auto", false, "fp_only", 0u64, reason)
         } else if severity == "MEDIUM" && (has_indicator || unknown_exec_review || vt_unverified) {
             let reason = if vt_unverified && vt_err_code == "MissingApiKey" {
-                "API key VirusTotal belum dikonfigurasi (degraded); butuh keputusan analis"
+                "VirusTotal API key is not configured (degraded); needs an analyst decision"
             } else if vt_unverified {
-                "VirusTotal tidak dapat diakses / rate-limited (degraded); butuh keputusan analis"
+                "VirusTotal is unreachable or rate-limited (degraded); needs an analyst decision"
             } else {
-                "indikator lemah / belum terverifikasi -> keputusan analis"
+                "weak or unverified indicator -> analyst decision"
             };
             (
                 "hitl-review",
@@ -546,7 +546,7 @@ pub fn evaluate_malware(input: &Value, th: &TiThresholds) -> Value {
                 false,
                 "fp_only",
                 0u64,
-                "tanpa indikator malware: dicatat untuk observasi",
+                "no malware indicators: recorded for observation",
             )
         };
 
@@ -711,7 +711,7 @@ pub fn evaluate_phishing(input: &Value) -> Value {
     } else if us_ready && us_score >= 40 {
         "suspicious"
     } else if gsb_status == "clean" || (us_ready && !us_malicious) {
-        "aman"
+        "safe"
     } else {
         "unverified"
     };
@@ -729,7 +729,7 @@ pub fn evaluate_phishing(input: &Value) -> Value {
     let norm_url = normalize_url_key(raw_url);
     let decision_key = format!("phish:{}", phish_hash_hex(&format!("{agent_id}|{norm_url}")));
 
-    let is_threat = verdict != "aman";
+    let is_threat = verdict != "safe";
     let auto_block = verdict == "malicious" && !is_ip_literal;
     let need_confirm =
         verdict == "suspicious" || verdict == "unverified" || (verdict == "malicious" && is_ip_literal);
@@ -741,52 +741,52 @@ pub fn evaluate_phishing(input: &Value) -> Value {
     };
 
     let (severity, severity_icon, severity_label) = match verdict {
-        "malicious" => ("HIGH", "HIGH", "BERBAHAYA"),
-        "suspicious" => ("MEDIUM", "WARN", "MENCURIGAKAN"),
-        "unverified" => ("UNVERIFIED", "UNVERIFIED", "PERLU VERIFIKASI"),
-        _ => ("SAFE", "SAFE", "AMAN"),
+        "malicious" => ("HIGH", "HIGH", "MALICIOUS"),
+        "suspicious" => ("MEDIUM", "WARN", "SUSPICIOUS"),
+        "unverified" => ("UNVERIFIED", "UNVERIFIED", "NEEDS REVIEW"),
+        _ => ("SAFE", "SAFE", "SAFE"),
     };
 
     let gsb_label = match gsb_type.as_str() {
         "SOCIAL_ENGINEERING" => "Phishing".to_string(),
         "MALWARE" => "Malware".to_string(),
         "UNWANTED_SOFTWARE" => "Unwanted software".to_string(),
-        "POTENTIALLY_HARMFUL_APPLICATION" => "Aplikasi berbahaya".to_string(),
+        "POTENTIALLY_HARMFUL_APPLICATION" => "Harmful application".to_string(),
         other => other.replace('_', " "),
     };
     let gsb_text = match gsb_status.as_str() {
-        "threat" => format!("TERDAFTAR - {gsb_label}"),
-        "clean" => "bersih".to_string(),
-        _ => "tidak tersedia".to_string(),
+        "threat" => format!("LISTED - {gsb_label}"),
+        "clean" => "clean".to_string(),
+        _ => "not available".to_string(),
     };
     let us_text = if us_ready {
         format!(
-            "skor {}{}",
+            "score {}{}",
             us_score,
             if us_malicious { " (malicious)" } else { "" }
         )
     } else {
-        "belum siap".to_string()
+        "not ready".to_string()
     };
 
     let decision_reason = if verdict == "malicious" && is_ip_literal {
-        "Indikator berbahaya menggunakan IP literal (tidak dapat di-sinkhole) -> keputusan analis".to_string()
+        "Malicious indicator uses a bare IP address (cannot be sinkholed) -> analyst decision".to_string()
     } else if gsb_threat {
-        "Google Safe Browsing menandai URL sebagai ancaman -> auto-block (sinkhole domain)"
+        "Google Safe Browsing lists the URL as a threat -> auto-block (sinkhole domain)"
             .to_string()
     } else if us_malicious {
         "URLScan.io verdict malicious -> auto-block (sinkhole domain)".to_string()
     } else if verdict == "unverified" {
-        "Sumber reputasi gagal/unverified -> tidak dianggap aman, keputusan analis".to_string()
+        "Reputation sources failed or unverified -> not treated as safe, analyst decision".to_string()
     } else if need_confirm {
-        format!("URLScan skor {us_score} (mencurigakan) -> keputusan analis (tombol)")
+        format!("URLScan score {us_score} (suspicious) -> analyst decision (buttons)")
     } else {
-        "URL dinilai aman oleh GSB/URLScan".to_string()
+        "GSB/URLScan rate the URL as safe".to_string()
     };
 
     let degraded = verdict == "unverified";
     let degraded_reason = if degraded {
-        "Deteksi TERDEGRADASI: sumber reputasi (GSB/URLScan) tidak dapat memverifikasi, keyakinan berkurang"
+        "DEGRADED detection: the reputation sources (GSB/URLScan) could not verify this, so confidence is lower"
     } else {
         ""
     };
@@ -1228,6 +1228,6 @@ mod tests {
         assert!(unk["policy_reason"]
             .as_str()
             .unwrap()
-            .contains("belum dikonfigurasi"));
+            .contains("not configured"));
     }
 }

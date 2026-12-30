@@ -298,7 +298,7 @@ fn extract_chain(body: &Value) -> Value {
         body.pointer("/rule/description"),
         body.get("rule_description"),
     ])
-    .unwrap_or_else(|| "Process chain mencurigakan".to_string());
+    .unwrap_or_else(|| "Suspicious process chain".to_string());
     let srcip = first_str(&[body.pointer("/agent/ip"), body.get("srcip")])
         .unwrap_or_else(|| "0.0.0.0".to_string());
     let filename = filename_from_path(&image);
