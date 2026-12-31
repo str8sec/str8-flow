@@ -32,6 +32,8 @@ const RISKY_EXT: &[&str] = &[
     "msi", "msp", "apk", "sh", "bash", "bin", "run", "elf", "deb", "rpm", "py", "pyc", "pl", "php",
     "wsf", "wsh", "lnk", "iso", "img", "dmg", "app", "desktop", "hta", "cpl", "sys", "drv", "ocx",
     "reg", "pif", "msc", "job", "scf", "inf", "ins", "asp", "aspx", "jsp", "vba",
+    // Office formats that can carry macros
+    "docm", "dotm", "xlsm", "xltm", "xlam", "xlsb", "pptm", "potm", "ppsm", "ppam",
 ];
 
 const BENIGN_EXT: &[&str] = &[
@@ -1104,6 +1106,31 @@ mod tests {
         assert_eq!(chain["should_active_response"], false);
         assert_eq!(chain["needs_decision"], true);
         assert_eq!(chain["action_kind"], "acknowledge");
+    }
+
+    #[test]
+    fn unknown_macro_document_requires_review_but_plain_or_clean_does_not() {
+        for name in ["invoice.docm", "Budget.XLSM", "slides.pptm"] {
+            let out = evaluate_malware(&json!({ "filename": name }), &default_th());
+            assert_eq!(out["policy_tier"], "hitl-review", "{name}");
+            assert_eq!(out["needs_decision"], true, "{name}");
+            assert_eq!(out["should_active_response"], false, "{name}");
+        }
+
+        let plain = evaluate_malware(&json!({ "filename": "invoice.docx" }), &default_th());
+        assert_eq!(plain["decision"], "no-indicator");
+
+        let known_clean = evaluate_malware(
+            &json!({
+                "filename": "invoice.docm",
+                "vt": { "data": { "attributes": { "last_analysis_stats": {
+                    "malicious": 0, "suspicious": 0, "harmless": 0, "undetected": 60
+                } } } }
+            }),
+            &default_th(),
+        );
+        assert_eq!(known_clean["decision"], "no-indicator");
+        assert_eq!(known_clean["needs_decision"], false);
     }
 
     #[test]
