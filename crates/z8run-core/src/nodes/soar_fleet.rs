@@ -51,7 +51,7 @@ pub struct SoarFleetNode {
 pub fn extract_valid_domain(raw: &str) -> Result<String, &'static str> {
     let s = raw.trim();
     if s.is_empty() {
-        return Err("target domain kosong");
+        return Err("target domain is empty");
     }
     let host = if let Ok(parsed) = url::Url::parse(s) {
         parsed.host_str().unwrap_or("").to_string()
@@ -69,13 +69,13 @@ pub fn extract_valid_domain(raw: &str) -> Result<String, &'static str> {
         || domain.parse::<std::net::IpAddr>().is_ok()
         || domain.contains(':')
     {
-        return Err("target bukan domain valid");
+        return Err("target is not a valid domain");
     }
     if PROTECTED_DOMAINS
         .iter()
         .any(|p| domain == *p || domain.ends_with(&format!(".{p}")))
     {
-        return Err("domain termasuk daftar protected");
+        return Err("the domain is on the protected list");
     }
     Ok(domain)
 }
@@ -132,7 +132,7 @@ pub fn build_webhook_log_payload(payload: &Value) -> Value {
     } else if payload.get("autonomy").and_then(|v| v.as_str()) == Some("notify-hold") {
         "notify-hold".to_string()
     } else if payload.get("policy_tier").and_then(|v| v.as_str()) == Some("observe")
-        || payload.get("verdict").and_then(|v| v.as_str()) == Some("aman")
+        || payload.get("verdict").and_then(|v| v.as_str()) == Some("safe")
     {
         "observed".to_string()
     } else {
@@ -444,7 +444,7 @@ impl NodeExecutor for SoarFleetNode {
                     .payload
                     .get("analyst")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("analis");
+                    .unwrap_or("analyst");
 
                 let (resolve_ok, reg) = if self.dry_run {
                     (true, json!({ "ok": true, "found": true }))
@@ -478,7 +478,7 @@ impl NodeExecutor for SoarFleetNode {
                         .get("error")
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
-                        .unwrap_or_else(|| "keputusan tidak ditemukan atau kedaluwarsa".to_string());
+                        .unwrap_or_else(|| "decision not found or expired".to_string());
                     if let Some(obj) = out.as_object_mut() {
                         obj.insert("registry".into(), reg);
                         obj.insert("resolve_error".into(), json!(err_reason));
@@ -546,7 +546,7 @@ impl NodeExecutor for SoarFleetNode {
                         "status": msg.payload.get("logStatus").cloned().unwrap_or(json!("analyst-fp")),
                         "by": analyst,
                         "action": action,
-                        "ai": format!("keputusan analis via Telegram ({analyst})"),
+                        "ai": format!("analyst decision via Telegram ({analyst})"),
                     });
                     fleet_logged = matches!(
                         http_json(
@@ -661,7 +661,7 @@ impl NodeExecutor for SoarFleetNode {
                     })
                     .collect();
                 let esc_text = format!(
-                    "ESKALASI SLA HITL ({count} keputusan lewat batas waktu)\n{}",
+                    "OVERDUE REVIEWS ({count} decisions past the time limit)\n{}",
                     summary_lines.join("\n")
                 );
                 Ok(vec![msg.derive(
@@ -858,7 +858,10 @@ impl NodeExecutor for SoarFleetNode {
                         "status": log_status,
                         "by": actor,
                         "action": fleet_action,
-                        "ai": format!("keputusan analis via Telegram ({analyst}): {status_str}"),
+                        "ai": format!(
+                            "analyst decision via Telegram ({analyst}): {}",
+                            if status_str == "gagal" { "failed" } else { "queued for the agent" }
+                        ),
                     });
                     let _ = http_json(
                         Method::POST,

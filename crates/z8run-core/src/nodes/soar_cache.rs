@@ -35,7 +35,7 @@ fn gsb_label(threat_type: &str) -> &str {
         "SOCIAL_ENGINEERING" => "Phishing",
         "MALWARE" => "Malware",
         "UNWANTED_SOFTWARE" => "Unwanted software",
-        "POTENTIALLY_HARMFUL_APPLICATION" => "Aplikasi berbahaya",
+        "POTENTIALLY_HARMFUL_APPLICATION" => "Harmful application",
         other => other,
     }
 }
@@ -781,7 +781,7 @@ impl NodeExecutor for SoarCacheNode {
                     parts.push_str(&format!("REVIEW {} | ", review.len()));
                 }
                 if !failed.is_empty() {
-                    parts.push_str(&format!("GAGAL {} | ", failed.len()));
+                    parts.push_str(&format!("FAILED {} | ", failed.len()));
                 }
                 if incomplete > 0 {
                     parts.push_str(&format!("UNVERIFIED {} | ", incomplete));
@@ -921,7 +921,7 @@ mod tests {
         assert_eq!(out[0].source_port, "output");
         assert_eq!(out[0].payload["checked"], 3);
         assert_eq!(out[0].payload["blocked"][0]["domain"], "malware.invalid");
-        assert_eq!(out[0].payload["review"][0]["reason"], "target bukan domain valid");
+        assert_eq!(out[0].payload["review"][0]["reason"], "target is not a valid domain");
         assert!(out[0].payload["message"]
             .as_str()
             .unwrap()
